@@ -1,0 +1,24 @@
+Midge Android ARM64 NEON port
+
+1. midge/src/nnue.h
+   - Added a shared ARM64 NEON code path for feature-row accumulator add/subtract.
+   - Added NEON fused quiet-move and ordinary-capture accumulator updates.
+   - Added NEON squared-clipped-ReLU output dot product, keeping 32-bit partial sums and a 64-bit final sum.
+   - Preserved the original AVX2 and scalar paths and the existing NNUE data format.
+   - Added Mach-O embedded-network assembly naming for Apple Silicon builds.
+
+2. midge/build.sh
+   - Documented the ARMv8-A NEON build target.
+   - Avoided unsupported static-libc linking on macOS.
+
+3. midge/README.md
+   - Added an ARM64/Apple Silicon build example and described the shared NEON path.
+
+4. .github/workflows/android.yml
+   - Added a clean Android NDK r27c / API 24 ARM64 NEON build.
+   - Downloads the official Midge 0.2 network and verifies its fixed SHA-256 and exact network shape.
+   - Embeds the NNUE network so the uploaded artifact is engine-only.
+   - Adds host bench, perft, and UCI checks, then verifies Android ELF, 16 KiB alignment, runtime linkage,
+     network embedding, and NEON instructions.
+
+No search, move-generation, UCI-option, network-training, or evaluation-weight changes were made.

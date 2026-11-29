@@ -6,6 +6,7 @@
 #   H=256 KB=4 ./build.sh            the king-bucket net
 #   ARCH=native ./build.sh           tuned to the machine it is built on (not for a release that moves machines)
 #   ARCH=x86-64 ./build.sh           no AVX2: the plain C++ path of the network (slower)
+#   ARCH=armv8-a+simd ./build.sh     ARM64 NEON (Android and Apple Silicon use the same NNUE kernels)
 #   CXX=clang++ ./build.sh           another compiler
 #   VERSION=0.2 ./build.sh           the version shown in "id name" (default: dev)
 #   DEV=1 ./build.sh                 a test build: the search test switches are listed as UCI options
@@ -30,6 +31,7 @@ if [ -n "$NET" ] && [ "$EMBED" != "0" ]; then cp "$NET" build/embed_net.bin; FLA
 if [ "$DEV" = "1" ]; then FLAGS="$FLAGS -DMIDGE_DEV"; fi
 case "$(uname -s)" in
   MINGW*|MSYS*|CYGWIN*) FLAGS="$FLAGS -static"; EXE=.exe ;;       # one file, no MSYS DLLs needed
+  Darwin*) EXE= ;;                                                 # macOS: use the system runtime; static libc is not supported
   *) if [ "$STATIC" = "0" ]; then FLAGS="$FLAGS -static-libstdc++ -static-libgcc"; else FLAGS="$FLAGS -static"; fi
      EXE= ;;                                                      # Linux: one file that needs nothing installed
 esac

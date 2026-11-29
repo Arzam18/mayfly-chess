@@ -140,15 +140,17 @@ other pair of time controls has been played.
 
 ## Building
 
-You need g++ 13 or later (or clang++), on Linux or on Windows under MSYS2.
+You need g++ 13 or later (or clang++), on Linux, macOS, or Windows under MSYS2.
 
-    H=512 VERSION=0.2 ./build.sh                 # for CPUs with AVX2 and BMI2
-    H=512 VERSION=0.2 ARCH=x86-64 ./build.sh     # for any 64-bit CPU
-    build/midge bench 12                         # prints a node count; it must match the one in CHANGES.md
+    H=512 VERSION=0.2 ./build.sh                    # x86-64 with AVX2 and BMI2
+    H=512 VERSION=0.2 ARCH=x86-64 ./build.sh        # portable x86-64
+    H=512 VERSION=0.2 ARCH=armv8-a+simd ./build.sh  # ARM64 NEON, including Apple Silicon
+    build/midge bench 12                            # prints a node count; it must match CHANGES.md
 
 Put the network file beside the executable as `midge_net.bin`. To build the network into the executable
 instead, name it in the build: `NET=path/to/midge_net.bin H=512 ./build.sh` (the release network is
-`midge_net.bin` from the 0.2 download).
+`midge_net.bin` from the 0.2 download). The ARM64 NEON implementation is shared by Android and Apple Silicon;
+on macOS, use `ARCH=armv8-a+simd` and the platform's `clang++` to build it.
 
 ## Tested, and not tested
 
