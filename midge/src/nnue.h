@@ -10,6 +10,9 @@
 #include <vector>
 #if defined(__AVX2__)
 #include <immintrin.h>
+#elif defined(__aarch64__) || defined(__arm64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#define MIDGE_NEON 1
 #endif
 #include "chess.h"
 
@@ -85,6 +88,10 @@ inline bool load(const std::string &path, std::string &err) {
 #ifdef _WIN32
 __asm__(".section .rdata,\"dr\"\n.balign 64\n.globl midge_embed_a\nmidge_embed_a:\n.incbin \"build/embed_net.bin\"\n"
         ".globl midge_embed_z\nmidge_embed_z:\n.text\n");
+#elif defined(__APPLE__)
+// Mach-O spells global C symbols with a leading underscore and uses segment,section names.
+__asm__(".section __TEXT,__const\n.p2align 6\n.globl _midge_embed_a\n_midge_embed_a:\n.incbin \"build/embed_net.bin\"\n"
+        ".globl _midge_embed_z\n_midge_embed_z:\n.text\n");
 #else
 __asm__(".section .rodata\n.balign 64\n.globl midge_embed_a\nmidge_embed_a:\n.incbin \"build/embed_net.bin\"\n"
         ".globl midge_embed_z\nmidge_embed_z:\n.text\n");
@@ -111,8 +118,24 @@ inline bool load_embedded(std::string &err) { err = "no network was built into t
   std::exit(1);
 }
 
-inline void add_row(int16_t *a, int fi) { const int16_t *w = net->w1[fi]; for (int i = 0; i < H; i++) a[i] += w[i]; }
-inline void sub_row(int16_t *a, int fi) { const int16_t *w = net->w1[fi]; for (int i = 0; i < H; i++) a[i] -= w[i]; }
+inline void add_row(int16_t *a, int fi) {
+  const int16_t *w = net->w1[fi];
+#if defined(MIDGE_NEON)
+  for (int i = 0; i < H; i += 8)
+    vst1q_s16(a + i, vaddq_s16(vld1q_s16(a + i), vld1q_s16(w + i)));
+#else
+  for (int i = 0; i < H; i++) a[i] += w[i];
+#endif
+}
+inline void sub_row(int16_t *a, int fi) {
+  const int16_t *w = net->w1[fi];
+#if defined(MIDGE_NEON)
+  for (int i = 0; i < H; i += 8)
+    vst1q_s16(a + i, vsubq_s16(vld1q_s16(a + i), vld1q_s16(w + i)));
+#else
+  for (int i = 0; i < H; i++) a[i] -= w[i];
+#endif
+}
 
 inline void refresh_one(const Position &p, int16_t *a, int c) {
   int kc = kclass(c, p.king_sq(c));
@@ -127,14 +150,30 @@ inline void refresh(const Position &p, Acc &a) { refresh_one(p, a.v[0], 0); refr
 inline bool fused(const Dirty &d, const int16_t *src, int16_t *a, int c, int kc) {
   if (d.n == 1 && d.from[0] >= 0 && d.to[0] >= 0) {
     const int16_t *wf = net->w1[feat(c, d.pc[0], d.from[0], kc)], *wt = net->w1[feat(c, d.pc[0], d.to[0], kc)];
+#if defined(MIDGE_NEON)
+    for (int i = 0; i < H; i += 8) {
+      int16x8_t v = vaddq_s16(vsubq_s16(vld1q_s16(src + i), vld1q_s16(wf + i)), vld1q_s16(wt + i));
+      vst1q_s16(a + i, v);
+    }
+#else
     for (int i = 0; i < H; i++) a[i] = int16_t(src[i] - wf[i] + wt[i]);
+#endif
     return true;
   }
   const int mv = d.to[0] >= 0 ? 0 : 1, rm = 1 - mv;   // a capture is written as the captured piece, then the mover
   if (d.n == 2 && d.from[mv] >= 0 && d.to[mv] >= 0 && d.from[rm] >= 0 && d.to[rm] < 0) {
     const int16_t *wf = net->w1[feat(c, d.pc[mv], d.from[mv], kc)], *wt = net->w1[feat(c, d.pc[mv], d.to[mv], kc)];
     const int16_t *wc = net->w1[feat(c, d.pc[rm], d.from[rm], kc)];
+#if defined(MIDGE_NEON)
+    for (int i = 0; i < H; i += 8) {
+      int16x8_t v = vsubq_s16(
+          vaddq_s16(vsubq_s16(vld1q_s16(src + i), vld1q_s16(wf + i)), vld1q_s16(wt + i)),
+          vld1q_s16(wc + i));
+      vst1q_s16(a + i, v);
+    }
+#else
     for (int i = 0; i < H; i++) a[i] = int16_t(src[i] - wf[i] + wt[i] - wc[i]);
+#endif
     return true;
   }
   return false;
@@ -216,6 +255,23 @@ inline int64_t screlu_dot(const int16_t *a, const int16_t *w) {
   _mm256_store_si256((__m256i *)l, s);
   int64_t t = 0;
   for (int i = 0; i < 8; i++) t += l[i];
+  return t;
+#elif defined(MIDGE_NEON)
+  // Keep partial sums in 32-bit lanes, then widen before the final horizontal sum.
+  // With the 512-wide release net and |w| <= 127, no individual lane can overflow.
+  int32x4_t s0 = vdupq_n_s32(0), s1 = vdupq_n_s32(0);
+  const int16x8_t zero = vdupq_n_s16(0), q = vdupq_n_s16(QA);
+  for (int i = 0; i < H; i += 8) {
+    int16x8_t v = vminq_s16(vmaxq_s16(vld1q_s16(a + i), zero), q);
+    int16x8_t vw = vmulq_s16(v, vld1q_s16(w + i));
+    s0 = vmlal_s16(s0, vget_low_s16(vw), vget_low_s16(v));
+    s1 = vmlal_s16(s1, vget_high_s16(vw), vget_high_s16(v));
+  }
+  int32_t lanes[8];
+  vst1q_s32(lanes, s0);
+  vst1q_s32(lanes + 4, s1);
+  int64_t t = 0;
+  for (int i = 0; i < 8; i++) t += lanes[i];
   return t;
 #else
   int64_t t = 0;
