@@ -1,0 +1,238 @@
+name: Midge Android ARM64 NEON
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - 'midge/src/**'
+      - 'midge/build.sh'
+      - 'midge/README.md'
+      - '.github/workflows/android.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: midge-android-arm64-neon-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANDROID_NDK_VERSION: '27.2.12479018'
+  ANDROID_API: '24'
+  MIDGE_NETWORK_SHA256: '8ae3fe5caf4f4faa9518e7af5f21f71e724702e4cd71ac8ea8915e0afc581921'
+
+jobs:
+  build-android-arm64:
+    name: Build Midge ARM64 NEON
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          # The legacy SDK package "tools" is no longer published.
+          packages: platform-tools
+
+      - name: Install Android NDK r27c
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-${ANDROID_HOME:?Android SDK path was not provided}}"
+          yes | sdkmanager --licenses >/dev/null || true
+          sdkmanager --install "ndk;${ANDROID_NDK_VERSION}"
+          NDK_ROOT="${SDK_ROOT}/ndk/${ANDROID_NDK_VERSION}"
+          TOOLCHAIN="${NDK_ROOT}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          test -x "${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang++"
+          echo "ANDROID_NDK_HOME=${NDK_ROOT}" >> "${GITHUB_ENV}"
+
+      - name: Download and verify the Midge 0.2 network
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/midge-network"
+          NETWORK_URL="https://github.com/rc397/mayfly-chess/releases/download/midge-0.2/midge_net.bin"
+          curl --fail --location --retry 3 --retry-all-errors --connect-timeout 20 \
+            "${NETWORK_URL}" -o "${RUNNER_TEMP}/midge-network/midge_net.bin"
+          printf '%s  %s\n' "${MIDGE_NETWORK_SHA256}" "${RUNNER_TEMP}/midge-network/midge_net.bin" | sha256sum --check
+
+          python3 - "${RUNNER_TEMP}/midge-network/midge_net.bin" <<'PY'
+          import math
+          import pathlib
+          import struct
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          data = path.read_bytes()
+          if len(data) < 28 or data[:4] != b"MIDG":
+              raise SystemExit("Invalid Midge network: missing MIDG header")
+
+          version, hidden, buckets, qa, qb = struct.unpack_from("<5i", data, 4)
+          offset = 24
+          if version == 2:
+              if len(data) < 32:
+                  raise SystemExit("Truncated Midge v2 network header")
+              (king_buckets,) = struct.unpack_from("<i", data, offset)
+              offset += 4
+          elif version == 1:
+              king_buckets = 1
+          else:
+              raise SystemExit(f"Unsupported Midge network version: {version}")
+
+          (cp_scale,) = struct.unpack_from("<f", data, offset)
+          offset += 4
+          if (hidden, buckets, qa, qb, king_buckets) != (512, 8, 255, 64, 1):
+              raise SystemExit(
+                  "Network shape mismatch: "
+                  f"H={hidden}, buckets={buckets}, QA={qa}, QB={qb}, KB={king_buckets}"
+              )
+          if not math.isfinite(cp_scale) or cp_scale <= 0:
+              raise SystemExit(f"Invalid network cp_scale: {cp_scale}")
+
+          expected_size = (
+              offset
+              + 768 * king_buckets * hidden * 2
+              + hidden * 2
+              + buckets * 2 * hidden * 2
+              + buckets * 4
+          )
+          if len(data) != expected_size:
+              raise SystemExit(
+                  f"Network size mismatch: found {len(data)}, expected {expected_size}"
+              )
+          print(
+              f"Validated Midge network v{version}: H={hidden}, KB={king_buckets}, "
+              f"{len(data)} bytes, cp_scale={cp_scale}"
+          )
+          PY
+
+      - name: Run host reference and move-generation checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd midge
+          mkdir -p build
+          cp "${RUNNER_TEMP}/midge-network/midge_net.bin" build/embed_net.bin
+
+          g++ -O3 -std=c++20 -Wall -DNDEBUG -march=x86-64 \
+            -pthread -DMIDGE_H=512 -DMIDGE_KB=1 -DMIDGE_VERSION='"0.2"' -DMIDGE_EMBED \
+            -o build/midge_host src/main.cpp
+          ./build/midge_host bench 12 | tee "${RUNNER_TEMP}/midge-host-bench.txt"
+          grep -Eq '^bench: 723006 nodes ' "${RUNNER_TEMP}/midge-host-bench.txt"
+
+          g++ -O3 -std=c++20 -Wall -DNDEBUG -march=x86-64 \
+            -o build/perft_host src/perft_main.cpp
+          cat > "${RUNNER_TEMP}/midge-perft.txt" <<'EOF'
+          rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1;5;4865609
+          r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1;4;4085603
+          8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1;5;674624
+          r3k2r/Pppp1ppp/1b3nbN/nP6/BBP1P3/q4N2/Pp1P2PP/R2Q1RK1 w kq - 0 1;4;422333
+          rnbq1k1r/pp1Pbppp/2p5/8/2B5/8/PPP1NnPP/RNBQK2R w KQ - 1 8;4;2103487
+          r4rk1/1pp1qppp/p1np1n2/2b1p1B1/2B1P1b1/P1NP1N2/1PP1QPPP/R4RK1 w - - 0 10;4;3894594
+          EOF
+          ./build/perft_host - < "${RUNNER_TEMP}/midge-perft.txt" | tee "${RUNNER_TEMP}/midge-perft-results.txt"
+          grep -Fq '6 of 6 passed' "${RUNNER_TEMP}/midge-perft-results.txt"
+
+          printf 'uci\nisready\nquit\n' | ./build/midge_host > "${RUNNER_TEMP}/midge-host-uci.txt"
+          grep -Fq 'id name Midge 0.2' "${RUNNER_TEMP}/midge-host-uci.txt"
+          grep -Fq 'info string net loaded (built in)' "${RUNNER_TEMP}/midge-host-uci.txt"
+          grep -Fq 'uciok' "${RUNNER_TEMP}/midge-host-uci.txt"
+          grep -Fq 'readyok' "${RUNNER_TEMP}/midge-host-uci.txt"
+
+      - name: Verify Android ARM64 NEON compiler target
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang++"
+          MACROS="$(printf '' | "${CXX}" -march=armv8-a+simd -dM -E -x c++ -)"
+          grep -q '^#define __aarch64__ 1$' <<< "${MACROS}"
+          grep -q '^#define __ARM_NEON 1$' <<< "${MACROS}"
+          echo "Compiler target: AArch64 Android API ${ANDROID_API}, ARMv8-A NEON"
+          "${CXX}" --version | head -n 1
+
+      - name: Build Midge Android ARM64 NEON
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CXX="${TOOLCHAIN}/aarch64-linux-android${ANDROID_API}-clang++"
+          cd midge
+          mkdir -p build
+          cp "${RUNNER_TEMP}/midge-network/midge_net.bin" build/embed_net.bin
+
+          "${CXX}" \
+            -O3 -DNDEBUG -std=c++20 -Wall \
+            -march=armv8-a+simd -mtune=cortex-a76 \
+            -DMIDGE_H=512 -DMIDGE_KB=1 -DMIDGE_VERSION='"0.2"' -DMIDGE_EMBED \
+            -pthread -fPIE -pie -static-libstdc++ \
+            -Wl,-z,max-page-size=16384 \
+            -o build/midge_android_arm64_neon \
+            src/main.cpp
+
+          test -s build/midge_android_arm64_neon
+
+      - name: Verify Android ELF and NEON code
+        shell: bash
+        run: |
+          set -euo pipefail
+          TOOLCHAIN="${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          READELF="${TOOLCHAIN}/llvm-readelf"
+          OBJDUMP="${TOOLCHAIN}/llvm-objdump"
+          NM="${TOOLCHAIN}/llvm-nm"
+          BIN="midge/build/midge_android_arm64_neon"
+
+          file "${BIN}"
+          "${READELF}" -h "${BIN}" | tee "${RUNNER_TEMP}/midge-elf-header.txt"
+          grep -q 'AArch64' "${RUNNER_TEMP}/midge-elf-header.txt"
+          grep -Eq 'Type:[[:space:]]+DYN' "${RUNNER_TEMP}/midge-elf-header.txt"
+
+          "${READELF}" -lW "${BIN}" | tee "${RUNNER_TEMP}/midge-elf-program-headers.txt"
+          grep -Fq '/system/bin/linker64' "${RUNNER_TEMP}/midge-elf-program-headers.txt"
+          export READELF BIN
+          python3 - <<'PY'
+          import os
+          import subprocess
+
+          output = subprocess.check_output(
+              [os.environ["READELF"], "-lW", os.environ["BIN"]], text=True
+          )
+          loads = [
+              line.split()
+              for line in output.splitlines()
+              if line.lstrip().startswith("LOAD ")
+          ]
+          if not loads:
+              raise SystemExit("No PT_LOAD segments found")
+          alignments = [int(parts[-1], 16) for parts in loads]
+          if any(value < 0x4000 for value in alignments):
+              raise SystemExit(f"PT_LOAD alignment below 16 KiB: {alignments}")
+          print(f"Verified {len(loads)} PT_LOAD segments at 16 KiB or greater")
+          PY
+
+          "${READELF}" -d "${BIN}" | tee "${RUNNER_TEMP}/midge-elf-dynamic.txt"
+          if grep -Eiq 'libc\+\+_shared|libstdc\+\+\.so' "${RUNNER_TEMP}/midge-elf-dynamic.txt"; then
+            echo "Unexpected shared C++ runtime dependency" >&2
+            exit 1
+          fi
+          "${NM}" "${BIN}" | grep -q 'midge_embed_a'
+
+          "${OBJDUMP}" -d "${BIN}" > "${RUNNER_TEMP}/midge-disassembly.txt"
+          if ! grep -Eiq '\b(smax|smin|mul|smlal|smlal2)[[:space:]]+v[0-9]+' "${RUNNER_TEMP}/midge-disassembly.txt"; then
+            echo "No expected AArch64 NEON instructions found" >&2
+            exit 1
+          fi
+          echo "Verified ARM64 NEON instructions and embedded network symbols"
+
+      - name: Upload engine-only artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Midge-Android-ARM64-NEON
+          path: midge/build/midge_android_arm64_neon
+          if-no-files-found: error
+          retention-days: 30
