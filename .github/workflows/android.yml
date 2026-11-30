@@ -220,7 +220,15 @@ jobs:
             echo "Unexpected shared C++ runtime dependency" >&2
             exit 1
           fi
-          "${NM}" "${BIN}" | grep -q 'midge_embed_a'
+          # Do not pipe llvm-nm directly into grep -q. grep may close the pipe
+          # as soon as it finds the symbol, causing llvm-nm to exit with EPIPE (74).
+          "${NM}" "${BIN}" > "${RUNNER_TEMP}/midge-symbols.txt"
+          if ! grep -Fq 'midge_embed_a' "${RUNNER_TEMP}/midge-symbols.txt"; then
+            echo "Embedded network start symbol midge_embed_a was not found" >&2
+            echo "Available embedded-network symbols:" >&2
+            grep -F 'midge_embed_' "${RUNNER_TEMP}/midge-symbols.txt" >&2 || true
+            exit 1
+          fi
 
           "${OBJDUMP}" -d "${BIN}" > "${RUNNER_TEMP}/midge-disassembly.txt"
           if ! grep -Eiq '\b(smax|smin|mul|smlal|smlal2)[[:space:]]+v[0-9]+' "${RUNNER_TEMP}/midge-disassembly.txt"; then
